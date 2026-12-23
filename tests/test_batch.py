@@ -95,11 +95,17 @@ def test_batch2_is_two_batch1(replacement: bool, deterministic_clustering: None,
         single_masks.append(masks[:])
     assert len(batch_masks) == len(single_masks[0]) == len(single_masks[1]) == 2 * STEPS
     heads = batch_masks[0].shape[0] // 2
-    for k, mask in enumerate(batch_masks):
-        assert torch.equal(mask[:heads], single_masks[0][k]) and torch.equal(mask[heads:], single_masks[1][k])
     single = torch.cat(singles, 0)
     diff = (both - single).abs().max().item()
     scale = single.abs().max().item()
-    print(f'replacement={replacement} max |logit diff| {diff:.3g} (max |logit| {scale:.3g})')
+    per_seq = [(both[i] - single[i]).abs().amax(-1) for i in range(2)]
+    first = [int((d > 0).nonzero()[0]) if (d > 0).any() else -1 for d in per_seq]
+    mismatch = [[k for k, m in enumerate(batch_masks) if not torch.equal(m[i * heads:(i + 1) * heads], single_masks[i][k])]
+                for i in range(2)]  # fmt: skip
+    print(f'replacement={replacement} max |logit diff| {diff:.3g} (max |logit| {scale:.3g}); first differing step '
+          f'per sequence {first}; lookup calls with another mask per sequence {[m[:10] for m in mismatch]} '
+          f'({[len(m) for m in mismatch]} of {len(batch_masks)})')
+    for k in range(2):
+        assert not mismatch[k]
     assert diff <= 2e-2 * scale
     assert (both.argmax(-1) == single.argmax(-1)).float().mean().item() >= 0.99

@@ -7,6 +7,9 @@ import subprocess
 import sys
 import types
 from pathlib import Path
+from typing import Iterator
+
+os.environ.setdefault('CUBLAS_WORKSPACE_CONFIG', ':4096:8')  # before CUDA starts: deterministic cuBLAS when asked
 
 import pytest
 import torch
@@ -84,8 +87,26 @@ def deterministic_append(data_new, centroids_old, counts_old, refine_data, k_ext
 
 
 @pytest.fixture
-def deterministic_clustering(monkeypatch: pytest.MonkeyPatch) -> None:
+def deterministic_clustering(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Deterministic k-means stand-ins, and PyTorch's deterministic algorithms: the value means (bf16 index_add_)
+    and the key variances (scatter_add_) otherwise add in a run-dependent order."""
     import multipoleattention.clustering as clustering
 
     monkeypatch.setattr(clustering, 'block_kmeans', deterministic_block_kmeans)
     monkeypatch.setattr(clustering, 'sequential_kmeans_append', deterministic_append)
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    yield
+    torch.use_deterministic_algorithms(False)
+
+
+@pytest.fixture
+def listed_gpu_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On a GPU upstream does not list, report it as an RTX A6000 (whose block sizes the fork uses there), so that
+    the upstream kernels run for comparison."""
+    from multipoleattention.kernel_wrappers import block_sizes
+
+    name = torch.cuda.get_device_name()
+    listed = any(n in name for n in ('A6000', 'A5000', 'A100', 'H100', 'L40S'))
+    if not listed:
+        assert block_sizes(name) == block_sizes('NVIDIA RTX A6000')
+        monkeypatch.setattr(torch.cuda, 'get_device_name', lambda *args: 'NVIDIA RTX A6000')

@@ -60,7 +60,7 @@ def call(lookup: Any, x: dict[str, Any], budget: float, **kwargs: Any) -> tuple[
 
 @requires_kernel_gpu
 @pytest.mark.parametrize('budget', [64.0, 1024.0])
-def test_default_is_upstream(budget: float, upstream_kernels: Any) -> None:
+def test_default_is_upstream(budget: float, upstream_kernels: Any, listed_gpu_name: None) -> None:
     from multipoleattention.kernel_wrappers import centroid_lookup
 
     x = lookup_inputs()
@@ -104,13 +104,14 @@ def test_variance_against_reference(budget: float, in_qk: bool) -> None:
 
     x = lookup_inputs()
     mask, centroid_mask, qk = call(centroid_lookup, x, budget, variances=x['variances'], variance_in_qk=in_qk)
-    score, selected, logit = reference(x, budget, True)
-    _, _, plain_logit = reference(x, budget, False)
+    score, selected, logit = (t.cpu() for t in reference(x, budget, True))
+    plain_logit = reference(x, budget, False)[2].cpu()
     # stored qk (log2 units): l + b with variance_in_qk, l otherwise (bf16)
     want = (logit if in_qk else plain_logit)[None] * LOG2E
     finite = torch.isfinite(want)
-    assert torch.equal(finite, torch.isfinite(qk.double()))
-    torch.testing.assert_close(qk.double()[finite], want[finite], rtol=2e-2, atol=5e-2)
+    qk = qk.double().cpu()
+    assert torch.equal(finite, torch.isfinite(qk))
+    torch.testing.assert_close(qk[finite], want[finite], rtol=2e-2, atol=5e-2)
     # the selection: the same clusters except where the score is within rounding of the threshold
     got = centroid_mask[0].cpu()
     n = x['num_keys'][0].cpu()
@@ -121,7 +122,7 @@ def test_variance_against_reference(budget: float, in_qk: bool) -> None:
     assert (differ <= close).all(), int((differ & ~close).sum())
     assert differ.float().mean() < 0.01
     # the variance term changes the ranking (otherwise the test would not test it)
-    assert not torch.equal(selected, reference(x, budget, False)[1])
+    assert not torch.equal(selected, reference(x, budget, False)[1].cpu())
     # token mask = the selected clusters of every token's label
     assert torch.equal(mask[0], centroid_mask[0].gather(1, x['clabels'][0]))
 
