@@ -174,6 +174,36 @@ def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
     return hidden_states.reshape(batch, num_key_value_heads * n_rep, slen, head_dim)
 
 
+def fold_batch(x: torch.Tensor) -> torch.Tensor:
+    """(B, H, ...) -> (1, B * H, ...): the Multipole kernels and the clustering take one sequence (Z = 1) with any
+    number of heads, and every head is independent, so a batch runs as B * H heads (all sequences of a batch have the
+    same length; there is no padding in this path)."""
+    return x.reshape(1, x.shape[0] * x.shape[1], *x.shape[2:])
+
+
+def cluster_value_means(value_states_cluster, cluster_labels_list, num_clusters_lst):
+    """Mean value of every cluster, per (folded) head, as upstream computes it (bf16 index_add_ / bincount)."""
+    value_centers_lst = []
+    for cluster_labels, num_clusters in zip(cluster_labels_list, num_clusters_lst):
+        temp_value_centers = []
+        for H in range(value_states_cluster.shape[1]):
+            value_data = value_states_cluster[0, H]
+            cluster_data = cluster_labels[0, H]
+
+            sums = torch.zeros(num_clusters, value_data.shape[-1], device=value_data.device, dtype=value_data.dtype)
+            sums.index_add_(0, cluster_data, value_data)
+
+            # get number of keys per cluster
+            num_keys = torch.bincount(cluster_data, minlength=num_clusters)  # shape (K,)
+
+            # divide sums by counts, clamping counts to avoid dividing by zero
+            centroids = sums / num_keys.clamp(min=1).unsqueeze(1)
+            temp_value_centers.append(centroids)
+
+        value_centers_lst.append(torch.stack(temp_value_centers).unsqueeze(0))
+    return value_centers_lst
+
+
 def eager_attention_forward(
     module: nn.Module,
     query: torch.Tensor,
@@ -337,32 +367,15 @@ class Qwen3Attention(nn.Module):
             rank = get_tp_rank() if self.inference_tp > 1 else key_states.device.index
 
             # truncate to remove SP
-            key_states_cluster = key_states_wrope[:,:,self.clustered_offset:self.clustered_length+self.clustered_offset,:].contiguous()
-            value_states_cluster = value_states[:,:,self.clustered_offset:self.clustered_length+self.clustered_offset,:].contiguous()
+            key_states_cluster = fold_batch(key_states_wrope[:,:,self.clustered_offset:self.clustered_length+self.clustered_offset,:].contiguous())
+            value_states_cluster = fold_batch(value_states[:,:,self.clustered_offset:self.clustered_length+self.clustered_offset,:].contiguous())
 
             # run clustering
             cluster_centers_list, cluster_labels_list, num_keys_list, cluster_labels_list_orig = run_clustering_online(key_states_cluster, self.num_clusters_lst, num_levels, rank=rank)
 
             # calculate the value centroids
             if self.use_replacement:
-                value_centers_lst = []
-                for cluster_labels, num_clusters in zip(cluster_labels_list, self.num_clusters_lst):
-                    temp_value_centers = []
-                    for H in range(key_states.shape[1]):
-                        value_data = value_states_cluster[0, H]
-                        cluster_data = cluster_labels[0, H]
-
-                        sums = torch.zeros(num_clusters, value_data.shape[-1], device=value_data.device, dtype=value_data.dtype)
-                        sums.index_add_(0, cluster_data, value_data)
-
-                        # get number of keys per cluster
-                        num_keys = torch.bincount(cluster_data, minlength=num_clusters)  # shape (K,)
-
-                        # divide sums by counts, clamping counts to avoid dividing by zero
-                        centroids = sums / num_keys.clamp(min=1).unsqueeze(1)
-                        temp_value_centers.append(centroids)
-
-                    value_centers_lst.append(torch.stack(temp_value_centers).unsqueeze(0))
+                value_centers_lst = cluster_value_means(value_states_cluster, cluster_labels_list, self.num_clusters_lst)
 
             # assign cluster centroids and labels
             self.cluster_centers_lst = cluster_centers_list
@@ -414,8 +427,8 @@ class Qwen3Attention(nn.Module):
             _,key_states_cluster = apply_rotary_pos_emb(key_states_cluster, key_states_cluster, cos, -sin)
 
             # copy over centroids
-            key_states_cluster = key_states_cluster[:,:,self.clustered_offset:self.clustered_offset+self.clustered_length,:]
-            value_states_cluster = value_states[:,:,self.clustered_offset:self.clustered_offset+self.clustered_length,:].contiguous()
+            key_states_cluster = fold_batch(key_states_cluster[:,:,self.clustered_offset:self.clustered_offset+self.clustered_length,:])
+            value_states_cluster = fold_batch(value_states[:,:,self.clustered_offset:self.clustered_offset+self.clustered_length,:].contiguous())
 
             # run clustering
             cluster_centers_list, cluster_labels_list, num_keys_list, cluster_labels_list_orig = run_clustering_online_update(
@@ -426,24 +439,7 @@ class Qwen3Attention(nn.Module):
 
             # calculate the value centroids
             if self.use_replacement:
-                value_centers_lst = []
-                for cluster_labels, num_clusters in zip(cluster_labels_list, self.num_clusters_lst):
-                    temp_value_centers = []
-                    for H in range(key_states.shape[1]):
-                        value_data = value_states_cluster[0, H]
-                        cluster_data = cluster_labels[0, H]
-
-                        sums = torch.zeros(num_clusters, value_data.shape[-1], device=value_data.device, dtype=value_data.dtype)
-                        sums.index_add_(0, cluster_data, value_data)
-
-                        # get number of keys per cluster
-                        num_keys = torch.bincount(cluster_data, minlength=num_clusters)  # shape (K,)
-
-                        # divide sums by counts, clamping counts to avoid dividing by zero
-                        centroids = sums / num_keys.clamp(min=1).unsqueeze(1)
-                        temp_value_centers.append(centroids)
-
-                    value_centers_lst.append(torch.stack(temp_value_centers).unsqueeze(0))
+                value_centers_lst = cluster_value_means(value_states_cluster, cluster_labels_list, self.num_clusters_lst)
 
             # assign cluster centroids and labels
             self.cluster_centers_lst = cluster_centers_list
@@ -460,7 +456,7 @@ class Qwen3Attention(nn.Module):
         # centroid lookup - unified code
         if online_gen:
             query_states = query_states_wrope.clone()
-            num_kv_heads = query_states.shape[1] // self.num_key_value_groups
+            num_kv_heads = query_states.shape[0] * query_states.shape[1] // self.num_key_value_groups
             query_states_reshaped = query_states.reshape(1,num_kv_heads,self.num_key_value_groups,-1)
 
             assert (len(self.cluster_centers_lst) <= 2) # only tested for 2 levels
@@ -529,12 +525,12 @@ class Qwen3Attention(nn.Module):
             value_states_inp = value_states[:, :, self.clustered_offset+self.clustered_length:, :].contiguous()
 
             # separating attn sink for wrope
-            key_states_inp = torch.cat((key_states[:, :, :self.clustered_offset, :], key_states_inp), dim=-2)
-            value_states_inp = torch.cat((value_states[:, :, :self.clustered_offset, :], value_states_inp), dim=-2)
+            key_states_inp = fold_batch(torch.cat((key_states[:, :, :self.clustered_offset, :], key_states_inp), dim=-2))
+            value_states_inp = fold_batch(torch.cat((value_states[:, :, :self.clustered_offset, :], value_states_inp), dim=-2))
 
             # prefix KV
-            key_states_cluster = key_states[:, :, self.clustered_offset:self.clustered_offset+self.clustered_length, :].contiguous()
-            value_states_cluster = value_states[:, :, self.clustered_offset:self.clustered_offset+self.clustered_length, :].contiguous()
+            key_states_cluster = fold_batch(key_states[:, :, self.clustered_offset:self.clustered_offset+self.clustered_length, :].contiguous())
+            value_states_cluster = fold_batch(value_states[:, :, self.clustered_offset:self.clustered_offset+self.clustered_length, :].contiguous())
 
             # set sm scale
             sm_scale = 1.0 / math.sqrt(query_states.size(-1))
@@ -542,7 +538,7 @@ class Qwen3Attention(nn.Module):
             # calculate replacement
             if self.use_replacement:
                 query_states = query_states_wrope.clone()
-                num_kv_heads = query_states.shape[1] // self.num_key_value_groups
+                num_kv_heads = query_states.shape[0] * query_states.shape[1] // self.num_key_value_groups
                 query_states_reshaped = query_states.reshape(1,num_kv_heads,self.num_key_value_groups,-1)
 
                 # Create o, l, and m tensors to accumulate, these should be post reduction
@@ -577,7 +573,7 @@ class Qwen3Attention(nn.Module):
 
             # assign query_states
             query_states = query_states_rope
-            num_kv_heads = query_states.shape[1] // self.num_key_value_groups
+            num_kv_heads = query_states.shape[0] * query_states.shape[1] // self.num_key_value_groups
             query_states_reshaped = query_states.reshape(1,num_kv_heads,self.num_key_value_groups,-1)
 
             # causal attention (to dynamic input tokens)
@@ -590,7 +586,7 @@ class Qwen3Attention(nn.Module):
             )
 
             query_states = query_states_rope.clone()
-            num_kv_heads = query_states.shape[1] // self.num_key_value_groups
+            num_kv_heads = query_states.shape[0] * query_states.shape[1] // self.num_key_value_groups
             query_states_reshaped = query_states.reshape(1,num_kv_heads,self.num_key_value_groups,-1)
 
             # compute k_idx
@@ -601,7 +597,7 @@ class Qwen3Attention(nn.Module):
                 attn_output_inp, max, denom, sm_scale=sm_scale
             )
 
-            attn_output = attn_output.reshape(1,attn_output.shape[1]*attn_output.shape[2],1,-1)
+            attn_output = attn_output.reshape(query_states.shape[0],query_states.shape[1],1,-1)  # (B, query heads, 1, D)
             attn_output = attn_output.transpose(1,2).to(query_states.dtype) # to match output from flash attn
 
             attn_weights = None
