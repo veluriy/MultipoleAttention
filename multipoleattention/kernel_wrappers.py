@@ -160,7 +160,10 @@ class _centroid_lookup_gen(torch.autograd.Function):
             BLOCK_DMODEL=Lk,
             USE_VAR=variances is not None,
             VAR_IN_QK=variances is not None and variance_in_qk,
-            num_warps=num_warps
+            num_warps=num_warps,
+            # the variance tiles (q*q and the variances) need shared memory: fewer pipeline stages than the default 3
+            # (64-wide tiles fit ~100 KB with 2 stages, 128-wide ones need 1); the upstream kernel keeps the default
+            **({"num_stages": 2 if BLOCK_N == 64 else 1} if variances is not None else {}),
         )
 
         # reshape to aggregate across kv heads
