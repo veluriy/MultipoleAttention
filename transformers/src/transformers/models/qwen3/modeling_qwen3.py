@@ -215,8 +215,12 @@ class Qwen3Attention(nn.Module):
         self.o_proj = nn.Linear(
             config.num_attention_heads * self.head_dim, config.hidden_size, bias=config.attention_bias
         )
-        self.q_norm = Qwen3RMSNorm(self.head_dim, eps=config.rms_norm_eps)  # unlike olmo, only on the head dim!
-        self.k_norm = Qwen3RMSNorm(self.head_dim, eps=config.rms_norm_eps)  # thus post q_norm does not need reshape
+        if getattr(config, "qk_norm", True):
+            self.q_norm = Qwen3RMSNorm(self.head_dim, eps=config.rms_norm_eps)  # unlike olmo, only on the head dim!
+            self.k_norm = Qwen3RMSNorm(self.head_dim, eps=config.rms_norm_eps)  # thus post q_norm does not need reshape
+        else:  # Llama: the same decoder without the per-head q/k RMSNorm (see multipoleattention/models.py)
+            self.q_norm = nn.Identity()
+            self.k_norm = nn.Identity()
         self.sliding_window = config.sliding_window
         if not (
             self.config.use_sliding_window

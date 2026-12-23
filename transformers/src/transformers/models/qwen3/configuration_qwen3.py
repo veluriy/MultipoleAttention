@@ -177,6 +177,7 @@ class Qwen3Config(PretrainedConfig):
         inference_tp=1,
         use_replacement=False,
         cluster_interval=128,
+        qk_norm=True,
         **kwargs,
     ):
         self.vocab_size = vocab_size
@@ -222,6 +223,9 @@ class Qwen3Config(PretrainedConfig):
 
         # cluster generation args
         self.cluster_interval = cluster_interval
+
+        # False: no per-head RMSNorm on q and k, i.e. the Llama decoder (multipoleattention/models.py)
+        self.qk_norm = qk_norm
 
         super().__init__(
             tie_word_embeddings=tie_word_embeddings,
