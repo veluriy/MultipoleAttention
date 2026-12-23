@@ -178,6 +178,7 @@ class Qwen3Config(PretrainedConfig):
         use_replacement=False,
         cluster_interval=128,
         qk_norm=True,
+        mlp_chunk_size=None,
         **kwargs,
     ):
         self.vocab_size = vocab_size
@@ -226,6 +227,9 @@ class Qwen3Config(PretrainedConfig):
 
         # False: no per-head RMSNorm on q and k, i.e. the Llama decoder (multipoleattention/models.py)
         self.qk_norm = qk_norm
+
+        # tokens per MLP chunk in a long forward (None: no chunking, as upstream)
+        self.mlp_chunk_size = mlp_chunk_size
 
         super().__init__(
             tie_word_embeddings=tie_word_embeddings,

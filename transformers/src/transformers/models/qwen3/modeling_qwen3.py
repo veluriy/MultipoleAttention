@@ -114,6 +114,16 @@ class Qwen3MLP(nn.Module):
         self.act_fn = ACT2FN[config.hidden_act]
 
     def forward(self, x):
+        # mlp_chunk_size (tokens): run a long prefill through the MLP in pieces of at most that many tokens, so that
+        # the intermediate activations of 128K tokens fit next to the KV on a 48 GB GPU. Decode steps are unchanged.
+        chunk = getattr(self.config, "mlp_chunk_size", None)
+        if chunk and x.dim() == 3 and x.shape[0] * x.shape[1] > chunk:
+            rows = max(1, chunk // x.shape[0])
+            out = torch.empty_like(x)
+            for start in range(0, x.shape[1], rows):
+                part = x[:, start : start + rows]
+                out[:, start : start + rows] = self.down_proj(self.act_fn(self.gate_proj(part)) * self.up_proj(part))
+            return out
         down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
         return down_proj
 
