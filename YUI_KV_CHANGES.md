@@ -59,4 +59,9 @@ YUI-KV の比較で使った計測（再現実験の `mp_perf.py`）を、この
 
 ## 動作の確認
 
-`python -m pytest -q tests/`（GPU のテストは計算能力 8.0 以上の GPU、Llama-3.1 のテストは環境変数 `LLAMA31` にチェックポイントのディレクトリ）。
+`python -m pytest -q tests/`（GPU のテストは計算能力 8.0 以上の GPU、Llama-3.1 のテストは環境変数 `LLAMA31` にチェックポイントのディレクトリ）。`8d7e0c2` で RTX A6000・RTX 3090 の両方で 23 件すべて通りました（A100 では、バッチ 2 の厳密な比較を除くテストを途中の版で確認）。
+
+## 実行上の注意
+
+- 元の k-means の距離（`kmeans_ops_sequential._sq_euclid`）は `torch.compile(mode="reduce-overhead")`（CUDA graph trees）です。`PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` のもとで長さの違うプロンプトを多数続けると、`Expected curr_block->next == nullptr` で止まります（PyTorch 2.7.1 で確認）。LongBench のように長さの違う入力を続けて流すときは、この設定を外してください。1 つの長さだけを測る速度のベンチでは起きていません。
+- 元のコードはバッチの系列がすべて同じ長さであることを前提にしています（パディングなし）。バッチ B の KV はすべて GPU に置くので、32K・B=8 の Llama-3.1-8B は 48 GB の GPU に載りません（KV だけで 32 GiB）。
