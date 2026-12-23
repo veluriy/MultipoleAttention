@@ -7,6 +7,17 @@ import triton.language as tl
 import time
 from multipoleattention.kernels import _fwd_kernel_qk_gen, _reduce_kernel_qk_gen, _fwd_centroid_simple_kernel_qk, _fwd_centroid_kernel_attn, _reduce_kernel_attn, compact_indices_kernel
 
+def block_sizes(gpu_name):
+    """(BLOCK_M, BLOCK_N) of the decode kernels by GPU name, as upstream: 64 on A6000 / A5000, 128 on A100 / H100 /
+    L40S. Other GPUs of compute capability 8.0 or higher, which upstream rejects, get the A6000 setting (the smaller
+    tiles; e.g. RTX 3090 is the A6000's chip, RTX 6000 Ada the L40S's)."""
+    if "A6000" in gpu_name or "A5000" in gpu_name:
+        return 64, 64
+    if "A100" in gpu_name or "H100" in gpu_name or "L40S" in gpu_name:
+        return 128, 128
+    return 64, 64
+
+
 class _attention_qk_gen(torch.autograd.Function):
 
     @staticmethod
@@ -17,15 +28,7 @@ class _attention_qk_gen(torch.autograd.Function):
         if capability[0] < 8:
             raise RuntimeError("Flash attention currently only supported for compute capability >= 80")
         gpu_name = torch.cuda.get_device_name(q.device)  # Assuming you're checking the first GPU
-        if "A6000" in gpu_name or "A5000" in gpu_name:
-            BLOCK_N = 64
-            BLOCK_M = 64
-        elif "A100" in gpu_name or "H100" in gpu_name or "L40S" in gpu_name:
-            BLOCK_N = 128
-            BLOCK_M = 128
-        else:
-            print(f"GPU not supported: {gpu_name}")
-            assert(False)
+        BLOCK_M, BLOCK_N = block_sizes(gpu_name)
         BLOCK_KV = 2048
 
         # shape constraints
@@ -100,15 +103,7 @@ class _centroid_lookup_gen(torch.autograd.Function):
         if capability[0] < 8:
             raise RuntimeError("Flash attention currently only supported for compute capability >= 80")
         gpu_name = torch.cuda.get_device_name(q.device)  # Assuming you're checking the first GPU
-        if "A6000" in gpu_name or "A5000" in gpu_name:
-            BLOCK_N = 64
-            BLOCK_M = 64
-        elif "A100" in gpu_name or "H100" in gpu_name or "L40S" in gpu_name:
-            BLOCK_N = 128
-            BLOCK_M = 128
-        else:
-            print(f"GPU not supported: {gpu_name}")
-            assert(False)
+        BLOCK_M, BLOCK_N = block_sizes(gpu_name)
         BLOCK_KV = 2048
 
         # number of KV heads and GQA factor
