@@ -204,6 +204,25 @@ def cluster_value_means(value_states_cluster, cluster_labels_list, num_clusters_
     return value_centers_lst
 
 
+def cluster_key_variances(key_states_cluster, cluster_labels_list, num_clusters_lst):
+    """Per-dimension variance of the keys of every cluster (population variance about the members' mean, fp32, then
+    the dtype of the keys), per (folded) head and level, from the same keys and labels as the centroids."""
+    keys = key_states_cluster[0].float()  # (H, N, D), the space of the centroids (keys without RoPE)
+    variances_lst = []
+    for cluster_labels, num_clusters in zip(cluster_labels_list, num_clusters_lst):
+        labels = cluster_labels[0]  # (H, N)
+        index = labels.unsqueeze(-1).expand(-1, -1, keys.shape[-1])
+        shape = (keys.shape[0], num_clusters, keys.shape[-1])
+        first = torch.zeros(shape, device=keys.device).scatter_add_(1, index, keys)
+        second = torch.zeros(shape, device=keys.device).scatter_add_(1, index, keys * keys)
+        counts = torch.zeros(shape[:2], device=keys.device).scatter_add_(1, labels, torch.ones_like(labels, dtype=keys.dtype))
+        counts = counts.clamp(min=1).unsqueeze(-1)
+        mean = first / counts
+        variances = (second / counts - mean * mean).clamp(min=0)
+        variances_lst.append(variances.to(key_states_cluster.dtype).unsqueeze(0))
+    return variances_lst
+
+
 def eager_attention_forward(
     module: nn.Module,
     query: torch.Tensor,
@@ -279,6 +298,11 @@ class Qwen3Attention(nn.Module):
         # clustering config parameters
         self.use_centroids = config.use_centroids
         self.use_replacement = config.use_replacement
+
+        # variance term of the centroid lookup: "none" (upstream), "lookup" (ranking only), "lookup+replacement" (also
+        # the logit of the centroid replacement); see multipoleattention/kernel_wrappers.centroid_lookup
+        self.centroid_variance = getattr(config, "centroid_variance", "none")
+        assert self.centroid_variance in ("none", "lookup", "lookup+replacement"), self.centroid_variance
 
         # recompute centroids on-the-fly
         self.percentiles_lst = config.percentiles_lst
@@ -377,6 +401,10 @@ class Qwen3Attention(nn.Module):
             if self.use_replacement:
                 value_centers_lst = cluster_value_means(value_states_cluster, cluster_labels_list, self.num_clusters_lst)
 
+            # per-dimension key variances of the clusters (variance term of the lookup)
+            if self.centroid_variance != "none":
+                self.key_variances_lst = cluster_key_variances(key_states_cluster, cluster_labels_list, self.num_clusters_lst)
+
             # assign cluster centroids and labels
             self.cluster_centers_lst = cluster_centers_list
             self.centroid_labels_lst = cluster_labels_list
@@ -441,6 +469,10 @@ class Qwen3Attention(nn.Module):
             if self.use_replacement:
                 value_centers_lst = cluster_value_means(value_states_cluster, cluster_labels_list, self.num_clusters_lst)
 
+            # per-dimension key variances of the clusters (variance term of the lookup)
+            if self.centroid_variance != "none":
+                self.key_variances_lst = cluster_key_variances(key_states_cluster, cluster_labels_list, self.num_clusters_lst)
+
             # assign cluster centroids and labels
             self.cluster_centers_lst = cluster_centers_list
             self.centroid_labels_lst = cluster_labels_list
@@ -483,7 +515,9 @@ class Qwen3Attention(nn.Module):
                     num_keys,
                     sm_scale,
                     self.percentiles_lst[i],
-                    self.num_key_value_groups
+                    self.num_key_value_groups,
+                    variances=self.key_variances_lst[i] if self.centroid_variance != "none" else None,
+                    variance_in_qk=self.centroid_variance == "lookup+replacement",
                 )
                 msk = msk.squeeze(0)
                 masks.append(msk)

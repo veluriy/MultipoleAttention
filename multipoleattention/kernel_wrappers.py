@@ -93,7 +93,7 @@ class _attention_qk_gen(torch.autograd.Function):
 class _centroid_lookup_gen(torch.autograd.Function):
 
     @staticmethod
-    def forward(ctx, q, k, centroid_labels, num_keys, sm_scale, budget, num_key_value_groups):
+    def forward(ctx, q, k, centroid_labels, num_keys, sm_scale, budget, num_key_value_groups, variances=None, variance_in_qk=False):
 
         # only support for Ampere now
         capability = torch.cuda.get_device_capability()
@@ -140,6 +140,11 @@ class _centroid_lookup_gen(torch.autograd.Function):
         # save query-key dot products for second stage
         qk = torch.zeros((q.shape[0], q.shape[1], q.shape[2], k.shape[2]), device=q.device, dtype=torch.bfloat16)
 
+        # per-dimension key variances of the clusters (laid out as k); k stands in when unused (never read)
+        if variances is not None:
+            assert variances.shape == k.shape
+        var = k if variances is None else variances
+
 
         # compute kernel
         _fwd_centroid_simple_kernel_qk[grid](
@@ -153,9 +158,13 @@ class _centroid_lookup_gen(torch.autograd.Function):
             score_avg.stride(0), score_avg.stride(1), score_avg.stride(2), score_avg.stride(3),
             qk.stride(0), qk.stride(1), qk.stride(2), qk.stride(3),
             q.shape[0], q.shape[1], q.shape[2], centroid_labels.shape[2], k.shape[2],
+            var, var.stride(0), var.stride(1), var.stride(2), var.stride(3),
+            0.5 * sm_scale * sm_scale * 1.44269504,  # (1/2d) sum_j q_j^2 var_cj in log2 units, sm_scale = 1/sqrt(d)
             BLOCK_M=BLOCK_M,
             BLOCK_N=BLOCK_N,
             BLOCK_DMODEL=Lk,
+            USE_VAR=variances is not None,
+            VAR_IN_QK=variances is not None and variance_in_qk,
             num_warps=num_warps
         )
 
@@ -298,8 +307,10 @@ qk_sparse_attention_kernel = _attention_qk_gen.apply
 centroid_replacement_kernel = _centroid_replacement.apply
 
 # wrapper function
-def centroid_lookup(q, centroids, clabels, num_keys, sm_scale, global_threshold, num_key_value_groups, correction=False):
-    return centroid_lookup_kernel_simple(q, centroids, clabels, num_keys, sm_scale, global_threshold, num_key_value_groups)
+# variances (optional, shaped as centroids): add (1/2d) sum_j q_j^2 var_cj to every centroid logit of the ranking;
+# variance_in_qk: also to the returned qk, i.e. to the logit of the centroid replacement
+def centroid_lookup(q, centroids, clabels, num_keys, sm_scale, global_threshold, num_key_value_groups, correction=False, variances=None, variance_in_qk=False):
+    return centroid_lookup_kernel_simple(q, centroids, clabels, num_keys, sm_scale, global_threshold, num_key_value_groups, variances, variance_in_qk)
 
 # wrapper function
 def dynamic_sparse_attention(q, k, v, k_idx, head_kv_len, num_kv_blocks, head_start_block, out, max, denom, sm_scale=None):

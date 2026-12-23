@@ -299,9 +299,14 @@ def _fwd_centroid_simple_kernel_qk(
     ssz, ssh, ssn, ssm, # shape = (Z,H,N_CTX_KV,num_query_blocks)
     sqkz, sqkh, sqkm, sqkn,
     Z, H, N_CTX_Q, N_CTX_KV, N_CENTROIDS,
+    Var, # per-dimension key variance of every cluster, shape = (Z,H,N_CENTROIDS,D); read only if USE_VAR
+    svarz, svarh, svarn, svard,
+    var_scale, # log2(e) / (2 d): the variance term in the units of qk
     BLOCK_M: tl.constexpr, # will load BLOCK_M queries
     BLOCK_N: tl.constexpr, # will compute self attention by blocks of BLOCK_N keys
-    BLOCK_DMODEL: tl.constexpr # dimensionality of heads: D
+    BLOCK_DMODEL: tl.constexpr, # dimensionality of heads: D
+    USE_VAR: tl.constexpr, # add var_scale * sum_j q_j^2 var_cj to the centroid logit of the ranking
+    VAR_IN_QK: tl.constexpr, # also to the stored QK (the logit of the centroid replacement)
 ):
     start_m = tl.program_id(0).to(tl.int64) # idx of sequence length chunk of size 128 (BLOCK_N)
     head_id = tl.program_id(1).to(tl.int64) # idx of head
@@ -329,6 +334,11 @@ def _fwd_centroid_simple_kernel_qk(
     # Load values
     q_vals = tl.load(Q + offs_q, mask=(offs_m[:, None] < N_CTX_Q) , other=0)
 
+    # variance term: q_j^2 against the per-dimension variances, laid out as the centroids
+    if USE_VAR:
+        q_sq = (q_vals.to(tl.float32) * q_vals.to(tl.float32)).to(Var.dtype.element_ty)
+        offs_var = head_id * svarh + offs_n[None, :] * svarn + offs_d[:, None] * svard
+
     # store estimate denominator
     m_prev = tl.zeros([BLOCK_M], dtype=tl.float32) - float("inf")
     denom = tl.zeros([BLOCK_M], dtype=tl.float32)
@@ -351,12 +361,23 @@ def _fwd_centroid_simple_kernel_qk(
         qk += tl.dot(q_vals, k_vals)
         qk *= sm_scale
 
-        # mask out beyond seqlen
-        #qk = tl.where(offs_n[None, :] < N_CENTROIDS, qk, float("-inf"))
-        qk = tl.where(active[None, :], qk, float("-inf"))
+        if USE_VAR:
+            var_vals = tl.load(Var + offs_var, mask=(offs_n[None, :] < N_CENTROIDS), other=0)
+            bias = tl.dot(q_sq, var_vals) * var_scale
+            offs_var += BLOCK_N * svarn
+            if VAR_IN_QK:
+                qk = tl.where(active[None, :], qk + bias, float("-inf"))
+                tl.store(QK + offs_qk, qk, mask=(offs_n[None, :] < N_CENTROIDS) & (offs_m[:, None] < N_CTX_Q))
+            else:
+                tl.store(QK + offs_qk, tl.where(active[None, :], qk, float("-inf")), mask=(offs_n[None, :] < N_CENTROIDS) & (offs_m[:, None] < N_CTX_Q))
+                qk = tl.where(active[None, :], qk + bias, float("-inf"))
+        else:
+            # mask out beyond seqlen
+            #qk = tl.where(offs_n[None, :] < N_CENTROIDS, qk, float("-inf"))
+            qk = tl.where(active[None, :], qk, float("-inf"))
 
-        # save qk
-        tl.store(QK + offs_qk, qk, mask=(offs_n[None, :] < N_CENTROIDS) & (offs_m[:, None] < N_CTX_Q))
+            # save qk
+            tl.store(QK + offs_qk, qk, mask=(offs_n[None, :] < N_CENTROIDS) & (offs_m[:, None] < N_CTX_Q))
 
         # normalization for numerical stability
         m_curr = tl.maximum(tl.max(qk, 1), m_prev)
@@ -392,6 +413,9 @@ def _fwd_centroid_simple_kernel_qk(
     # offset for max output score, shape = (Z,H,N_CTX_KV,num_query_blocks)
     offs_s = head_id * ssh + offs_n * ssn + start_m * ssm
 
+    if USE_VAR:
+        offs_var = head_id * svarh + offs_n[None, :] * svarn + offs_d[:, None] * svard
+
     # loop over blocks
     for _ in range(0, end_n):
         # Load values for K (use kv_len to detect last valid key)
@@ -401,6 +425,11 @@ def _fwd_centroid_simple_kernel_qk(
         qk = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.bfloat16)
         qk += tl.dot(q_vals, k_vals)
         qk *= sm_scale
+
+        if USE_VAR:
+            var_vals = tl.load(Var + offs_var, mask=(offs_n[None, :] < N_CENTROIDS), other=0)
+            qk = qk + tl.dot(q_sq, var_vals) * var_scale
+            offs_var += BLOCK_N * svarn
 
         # rescale by max
         qk = qk - m_prev[:, None]

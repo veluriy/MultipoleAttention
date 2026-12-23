@@ -179,6 +179,7 @@ class Qwen3Config(PretrainedConfig):
         cluster_interval=128,
         qk_norm=True,
         mlp_chunk_size=None,
+        centroid_variance="none",
         **kwargs,
     ):
         self.vocab_size = vocab_size
@@ -230,6 +231,9 @@ class Qwen3Config(PretrainedConfig):
 
         # tokens per MLP chunk in a long forward (None: no chunking, as upstream)
         self.mlp_chunk_size = mlp_chunk_size
+
+        # variance term of the centroid lookup: "none" (upstream), "lookup", "lookup+replacement"
+        self.centroid_variance = centroid_variance
 
         super().__init__(
             tie_word_embeddings=tie_word_embeddings,
