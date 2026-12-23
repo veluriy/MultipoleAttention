@@ -2,8 +2,9 @@
 
 1. Batch 1 is the upstream code: the same tiny model under the upstream modeling_qwen3.py (from git) and under this
    fork gives bit-identical logits over the prefill and 150 decode steps (one decode-time cluster update included).
-2. Batch 2 is two batch-1 runs: the centroid-lookup masks of every layer and step are identical, and the logits agree
-   to the rounding of the batched projections (cuBLAS may pick another kernel for 2 rows than for 1).
+2. Batch 2 is two batch-1 runs: the centroid-lookup masks of every layer and step and the logits are identical.
+   The linear layers compute in float64 here (then round to bf16 as before): in bf16, cuBLAS may take other kernels
+   for 2 sequences than for 1, and that rounding flips the occasional cluster at the budget threshold.
 
 The k-means is replaced by a deterministic stand-in (conftest.deterministic_clustering): the upstream k-means draws
 random initial centroids for every head in turn, so a batch of 2 draws other numbers than two runs of 1.
@@ -72,6 +73,11 @@ def test_batch1_matches_upstream(replacement: bool, upstream_modeling: Any, dete
     assert torch.equal(a, b)
 
 
+def float64_linear(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
+    out = torch.matmul(x.double(), weight.double().t())
+    return (out if bias is None else out + bias.double()).to(x.dtype)
+
+
 @requires_kernel_gpu
 @pytest.mark.parametrize('replacement', [True, False])
 def test_batch2_is_two_batch1(replacement: bool, deterministic_clustering: None, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -84,6 +90,7 @@ def test_batch2_is_two_batch1(replacement: bool, deterministic_clustering: None,
         return out
 
     monkeypatch.setattr(modeling_qwen3, 'centroid_lookup', recording_lookup)
+    monkeypatch.setattr(torch.nn.functional, 'linear', float64_linear)
     model = tiny_model(tiny_config(use_replacement=replacement))
     ids, steps = tokens(2, 2)
     both = run(model, ids, steps)
@@ -95,17 +102,6 @@ def test_batch2_is_two_batch1(replacement: bool, deterministic_clustering: None,
         single_masks.append(masks[:])
     assert len(batch_masks) == len(single_masks[0]) == len(single_masks[1]) == 2 * STEPS
     heads = batch_masks[0].shape[0] // 2
-    single = torch.cat(singles, 0)
-    diff = (both - single).abs().max().item()
-    scale = single.abs().max().item()
-    per_seq = [(both[i] - single[i]).abs().amax(-1) for i in range(2)]
-    first = [int((d > 0).nonzero()[0]) if (d > 0).any() else -1 for d in per_seq]
-    mismatch = [[k for k, m in enumerate(batch_masks) if not torch.equal(m[i * heads:(i + 1) * heads], single_masks[i][k])]
-                for i in range(2)]  # fmt: skip
-    print(f'replacement={replacement} max |logit diff| {diff:.3g} (max |logit| {scale:.3g}); first differing step '
-          f'per sequence {first}; lookup calls with another mask per sequence {[m[:10] for m in mismatch]} '
-          f'({[len(m) for m in mismatch]} of {len(batch_masks)})')
-    for k in range(2):
-        assert not mismatch[k]
-    assert diff <= 2e-2 * scale
-    assert (both.argmax(-1) == single.argmax(-1)).float().mean().item() >= 0.99
+    for k, mask in enumerate(batch_masks):
+        assert torch.equal(mask[:heads], single_masks[0][k]) and torch.equal(mask[heads:], single_masks[1][k]), k
+    assert torch.equal(both, torch.cat(singles, 0))
